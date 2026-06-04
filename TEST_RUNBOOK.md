@@ -122,7 +122,7 @@ exit
 
 7 交换机环：`s1 — s2 — s3 — s4 — s5 — s6 — s7 — s1`，`h_i` 仅连 `s_i`（14 节点 / 14 边）。
 
-<!-- ![Complex 初始拓扑](img/topo_init.png) -->
+![Complex 初始拓扑](img/topo_init.png)
 
 ```text
 h1 s1  h2 s2  h3 s3  h4 s4  h5 s5  h6 s6  h7 s7
