@@ -55,6 +55,146 @@ exit
 
 **期望：** IP 在 `192.168.1.2`–`192.168.1.100`。不要用 `pingall`。
 
+### 2.1 Bonus：DHCP 租约期限与过期回收
+
+实现要点（代码位置，便于写报告）：
+
+| 功能 | 位置 |
+|------|------|
+| 可配置租约 `lease_time`、OFFER/ACK 的 option 51 | `dhcp.py` → `Config` / `assemble_offer` / `assemble_ack` |
+| 租约内同 MAC 复用 IP；续租不推迟服务端过期 | `dhcp.py` → `_allocate_new_ip`、`_is_dhcp_renewal` |
+| 到期删除 `allocated_ips` / `lease_record` | `dhcp.py` → `clean_expired_lease()` |
+| 每 5 秒轮询清理 + 倒计时日志 | `controller.py` → `DHCP_LEASE_CLEANUP_INTERVAL`、`_dhcp_lease_cleanup_loop` |
+
+**演示前配置（必做）：**
+
+1. 在 `dhcp.py` 的 `Config` 中设置短租约，例如 `lease_time = 10`（秒）。仅测基础 DHCP、不需要看过期时可用 `3600`。
+2. **保存后重启终端 1 的 controller**（不重启则仍用旧租约秒数）。
+3. 终端 2 每次演示前 `sudo mn -c`，再跑 `tests/dhcp_test`。
+
+启动 controller 后，终端 1 应出现类似：
+
+```text
+DHCP bonus: lease_time=10s, cleanup every 5s (expect CLEAN ~15s after ACK)
+```
+
+---
+
+#### 步骤 A：基础分配仍正常（与 §2 相同）
+
+**终端 1：**
+
+```bash
+conda activate cs305
+cd ~/CS305-2026Spring-Project
+sudo mn -c
+osken-manager --observe-links controller.py
+```
+
+**终端 2：**
+
+```bash
+conda activate cs305
+cd ~/CS305-2026Spring-Project/tests/dhcp_test
+sudo mn -c
+sudo env "PATH=$PATH" python test_network.py
+```
+
+```bash
+h1 ifconfig
+h2 ifconfig
+```
+
+**期望：** 两台 IP 均在 `192.168.1.2`–`192.168.1.100`（常见 h1→`.2`，h2→`.3`）。不要用 `pingall`。
+
+---
+
+#### 步骤 B：租约内复用同一 IP（续租 / 重新 dhclient）
+
+仍在 Mininet CLI，**不要先等 15 秒**：
+
+```bash
+h1 ifconfig h1-eth0
+h1 cmdkill dhclient 2>/dev/null; true
+h1 cmd -- dhclient -v h1-eth0
+h1 ifconfig h1-eth0
+```
+
+**期望：**
+
+- 两次 `ifconfig` 中 IPv4 **相同**
+- 终端 1 有 `[DHCP SUCCESS] Sent DHCP ACK`，**没有** `[DHCP CLEAN]`
+
+---
+
+#### 步骤 C：等待过期回收（Bonus 核心）
+
+记下 h1 的 IP 后，**在 CLI 中安静等待约 12～15 秒**（`lease_time` + 最多一轮 5s 清理间隔）。**不要**在此时 Ctrl+C 关掉 controller。
+
+观察 **终端 1**：
+
+1. 等待期间周期性出现：`DHCP leases: N active, soonest expires in Xs`（倒计时到 0）
+2. 随后出现：
+
+```text
+[DHCP CLEAN] Lease expired, recycle MAC:... IP:192.168.1.x
+DHCP lease cleanup: recycled 1 binding(s)
+```
+
+h1、h2 各有一条 CLEAN 时，可能相隔几秒（脚本启动时分别为两台分配过租约）。
+
+**说明：** 回收的是**控制器侧** MAC↔IP 绑定；主机上 `ifconfig` 可能仍显示旧 IP，直到再次 `dhclient`。
+
+---
+
+#### 步骤 D：过期后重新申请
+
+```bash
+h1 cmdkill dhclient 2>/dev/null; true
+h1 cmd -- dhclient -v h1-eth0
+h1 ifconfig h1-eth0
+```
+
+**期望：** 仍能拿到 `192.168.1.2`–`192.168.1.100` 内合法地址；终端 1 再次出现 OFFER/ACK 日志。
+
+---
+
+#### 可选：抓包验证 option 51（报告截图用）
+
+在**第三个终端**（Mininet 已启动后）：
+
+```bash
+sudo tcpdump -i h1-eth0 -n -v 'udp port 67 or udp port 68' -c 15
+```
+
+CLI 中：
+
+```bash
+h1 cmdkill dhclient 2>/dev/null; true
+h1 cmd -- dhclient -v h1-eth0
+```
+
+在 tcpdump 中查看 **DHCP Offer / ACK** 的 `Option 51 (Lease Time)`，应与 `dhcp.py` 里 `lease_time` 一致（演示为 **10**）。
+
+---
+
+#### 演示结束后
+
+- 将 `dhcp.py` 中 `lease_time` 改回 `3600`（若日常不再演示 Bonus）。
+- 换测 switching / firewall 前：**重启 controller** + `sudo mn -c`。
+
+---
+
+#### 常见问题
+
+| 现象 | 处理 |
+|------|------|
+| 一直等不到 `[DHCP CLEAN]` | 确认 `lease_time=10` 且**已重启 controller**；步骤 C 需空等 **≥12s**，勿过早 Ctrl+C |
+| 启动日志仍显示 `lease_time=3600s` | 未保存 `dhcp.py` 或未重启 controller |
+| 有 ACK 但从不出现 `DHCP leases: ...` | 租约尚未写入（检查是否先有 OFFER→ACK）；或 controller 非本仓库代码 |
+| 步骤 B IP 变了 | 可能已过期；先完成步骤 B 再执行步骤 C |
+| 想用 3600s 租约做基础测试 | 可以；过期回收需等待约 1 小时，不适合 Lab Demo |
+
 ---
 
 ## 3. Switching 基础（三角形）
@@ -82,6 +222,54 @@ exit
 **期望：** 开头 `pingall` → `0% dropped`；断 s1–s2 仍通；双断后 h1 隔离；恢复后仍 `0% dropped`。链路变化看 **终端 1** 路径打印（非每次 pingall）。
 
 **自检：** 终端 1 出现 `h1(10.0.0.1)`，而非 `h1(0.0.0.0)`。
+
+### 3.1 Bonus：多种最短路径算法（`CS305_ROUTING`）
+
+**换算法前：请在终端 1 重启 controller**（`sudo mn -c` 后再起 Mininet）。
+
+支持：`dijkstra`（默认）、`bellman-ford`、`bfs`、`networkx`。无权拓扑上边权均为 1，**四种算法路径与 distance 应一致**；演示重点是切换算法后 `pingall` 仍 0% 丢包，且终端 1 日志标明当前算法。
+
+**终端 1 示例（Bellman-Ford）：**
+
+```bash
+conda activate cs305
+cd ~/CS305-2026Spring-Project
+sudo mn -c
+export CS305_ROUTING=bellman-ford
+osken-manager --observe-links controller.py
+```
+
+启动时应看到：`Routing algorithm: bellman-ford (...)`。
+
+**终端 2：** 仍用 `tests/switching_test`（与 §3 相同）：
+
+```bash
+conda activate cs305
+cd ~/CS305-2026Spring-Project/tests/switching_test
+sudo mn -c
+sudo env "PATH=$PATH" python test_network.py
+```
+
+```bash
+pingall
+exit
+```
+
+**期望：**
+
+- `pingall` → `0% dropped`
+- 终端 1：`Host pair paths (routing=bellman-ford):`，且 h1→h2 为 `h1 -> s1 -> s2 -> h2, distance=3`（与 Dijkstra 相同）
+
+**对比演示（建议 Demo 做两轮）：**
+
+| 轮次 | 终端 1 |
+|------|--------|
+| A | `export CS305_ROUTING=dijkstra` → 重启 controller → switching_test → `pingall` |
+| B | `export CS305_ROUTING=networkx`（或 `bfs`）→ **重启 controller** → `sudo mn -c` → 再跑 switching_test → `pingall` |
+
+可选：在 CLI 执行 `link s1 s2 down` / `up`，确认终端 1 路径随拓扑变化且仍连通（与 §3 相同）。
+
+**未设置环境变量时** 使用默认 `dijkstra`，与必修课行为一致。
 
 ---
 

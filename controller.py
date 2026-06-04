@@ -14,7 +14,9 @@ from os_ken.lib.packet import ipv4
 from os_ken.lib.packet import packet
 from os_ken.lib.packet import udp
 from dhcp import DHCPServer
+from os_ken.lib import hub
 from collections import defaultdict, deque
+import os
 import time
 from ofctl_utilis import OfCtl, OfCtl_v1_0, OfCtl_after_v1_2, VLANID_NONE
 import logging
@@ -30,6 +32,11 @@ class ControllerApp(app_manager.OSKenApp):
     SWITCH_FLOW_COOKIE = 0x305001
     SWITCH_FLOW_PRIORITY = 100
     ARP_PACKETIN_PRIORITY = 200
+    # Bonus: poll dhcp.clean_expired_lease(); interval only lives in controller
+    DHCP_LEASE_CLEANUP_INTERVAL = 5
+    # Bonus: shortest-path algorithm for flow install (override via CS305_ROUTING)
+    ROUTING_ALGORITHMS = ('dijkstra', 'bellman-ford', 'bfs', 'networkx')
+    DEFAULT_ROUTING_ALGO = 'dijkstra'
 
     def __init__(self, *args, **kwargs):
         super(ControllerApp, self).__init__(*args, **kwargs)
@@ -38,6 +45,38 @@ class ControllerApp(app_manager.OSKenApp):
         self.adjacency = defaultdict(dict)
         self.host_table = {}
         self.ip_to_mac = {}
+        self._routing_algo = self._resolve_routing_algo()
+        self.logger.info(
+            'Routing algorithm: %s (export CS305_ROUTING=%s to switch)',
+            self._routing_algo,
+            '|'.join(self.ROUTING_ALGORITHMS),
+        )
+        self.logger.info(
+            'DHCP bonus: lease_time=%ss, cleanup every %ss (expect CLEAN ~%ss after ACK)',
+            DHCPServer.lease_time,
+            self.DHCP_LEASE_CLEANUP_INTERVAL,
+            DHCPServer.lease_time + self.DHCP_LEASE_CLEANUP_INTERVAL,
+        )
+        hub.spawn(self._dhcp_lease_cleanup_loop)
+
+    def _dhcp_lease_cleanup_loop(self):
+        interval = max(1, self.DHCP_LEASE_CLEANUP_INTERVAL)
+        while True:
+            hub.sleep(interval)
+            try:
+                if DHCPServer.lease_record:
+                    now = time.time()
+                    soonest = min(DHCPServer.lease_record.values()) - now
+                    self.logger.info(
+                        'DHCP leases: %d active, soonest expires in %.0fs',
+                        len(DHCPServer.lease_record),
+                        max(0.0, soonest),
+                    )
+                n = DHCPServer.clean_expired_lease()
+                if n:
+                    self.logger.info('DHCP lease cleanup: recycled %d binding(s)', n)
+            except Exception as e:
+                self.logger.error('DHCP lease cleanup failed: %s', e)
 
     def _register_host(self, host):
         ipv4_addr = host.ipv4[0] if host.ipv4 else None
@@ -54,8 +93,23 @@ class ControllerApp(app_manager.OSKenApp):
         for link in topo_api.get_all_link(self):
             self.adjacency[link.src.dpid][link.dst.dpid] = link.src.port_no
 
-    def _dijkstra(self, src_dpid):
+    def _resolve_routing_algo(self):
+        algo = os.environ.get('CS305_ROUTING', self.DEFAULT_ROUTING_ALGO).strip().lower()
+        if algo not in self.ROUTING_ALGORITHMS:
+            self.logger.warning(
+                'Unknown CS305_ROUTING=%r, falling back to %s',
+                algo,
+                self.DEFAULT_ROUTING_ALGO,
+            )
+            return self.DEFAULT_ROUTING_ALGO
+        return algo
+
+    def _all_switch_dpids(self):
+        return set(self.adjacency.keys()) | set(self.switch_ofctl.keys())
+
+    def _dijkstra_with_prev(self, src_dpid):
         dist = {src_dpid: 0}
+        prev = {}
         pq = [(0, src_dpid)]
         while pq:
             d, u = heapq.heappop(pq)
@@ -65,8 +119,95 @@ class ControllerApp(app_manager.OSKenApp):
                 nd = d + 1
                 if v not in dist or nd < dist[v]:
                     dist[v] = nd
+                    prev[v] = u
                     heapq.heappush(pq, (nd, v))
+        return dist, prev
+
+    def _bellman_ford_with_prev(self, src_dpid):
+        nodes = self._all_switch_dpids()
+        dist = {n: float('inf') for n in nodes}
+        prev = {}
+        if src_dpid not in nodes:
+            nodes.add(src_dpid)
+            dist[src_dpid] = 0
+        else:
+            dist[src_dpid] = 0
+        for _ in range(max(0, len(nodes) - 1)):
+            updated = False
+            for u in list(nodes):
+                if dist[u] == float('inf'):
+                    continue
+                for v in self.adjacency.get(u, {}):
+                    nd = dist[u] + 1
+                    if nd < dist.get(v, float('inf')):
+                        dist[v] = nd
+                        prev[v] = u
+                        updated = True
+            if not updated:
+                break
+        reachable = {k: int(v) for k, v in dist.items() if v != float('inf')}
+        return reachable, prev
+
+    def _bfs_with_prev(self, src_dpid):
+        dist = {src_dpid: 0}
+        prev = {}
+        queue = deque([src_dpid])
+        while queue:
+            u = queue.popleft()
+            for v in self.adjacency.get(u, {}):
+                if v not in dist:
+                    dist[v] = dist[u] + 1
+                    prev[v] = u
+                    queue.append(v)
+        return dist, prev
+
+    def _networkx_with_prev(self, src_dpid):
+        graph = nx.Graph()
+        for u, neighbors in self.adjacency.items():
+            for v in neighbors:
+                graph.add_edge(u, v)
+        if src_dpid not in graph:
+            graph.add_node(src_dpid)
+        if graph.number_of_nodes() == 0:
+            return {src_dpid: 0}, {}
+        lengths = nx.single_source_shortest_path_length(graph, src_dpid)
+        paths = nx.single_source_shortest_path(graph, src_dpid)
+        prev = {}
+        for node, path in paths.items():
+            if len(path) >= 2:
+                prev[node] = path[-2]
+        return dict(lengths), prev
+
+    def _shortest_distances_and_prev(self, src_dpid):
+        if self._routing_algo == 'dijkstra':
+            return self._dijkstra_with_prev(src_dpid)
+        if self._routing_algo == 'bellman-ford':
+            return self._bellman_ford_with_prev(src_dpid)
+        if self._routing_algo == 'bfs':
+            return self._bfs_with_prev(src_dpid)
+        if self._routing_algo == 'networkx':
+            return self._networkx_with_prev(src_dpid)
+        return self._dijkstra_with_prev(src_dpid)
+
+    def _shortest_distances(self, src_dpid):
+        dist, _ = self._shortest_distances_and_prev(src_dpid)
         return dist
+
+    def _switch_path_from_prev(self, src_dpid, dst_dpid, prev):
+        if src_dpid == dst_dpid:
+            return [src_dpid]
+        if dst_dpid not in prev:
+            return []
+        path = [dst_dpid]
+        cur = prev[dst_dpid]
+        while cur != src_dpid:
+            path.append(cur)
+            cur = prev.get(cur)
+            if cur is None:
+                return []
+        path.append(src_dpid)
+        path.reverse()
+        return path
 
     def _get_out_port_from_dist(self, sw, dst_dpid, dst_port, dist):
         if sw == dst_dpid:
@@ -97,7 +238,7 @@ class ControllerApp(app_manager.OSKenApp):
             dst_dpid = dst.port.dpid
             dst_port = dst.port.port_no
             dst_mac = dst.mac
-            dist = self._dijkstra(dst_dpid)
+            dist = self._shortest_distances(dst_dpid)
 
             for sw in all_switches:
                 if sw not in dist:
@@ -133,42 +274,16 @@ class ControllerApp(app_manager.OSKenApp):
         return '%s(%s)' % (name_map.get(host.mac, host.mac), ip)
 
     def _compute_path(self, src, dst, name_map, mac_to_host):
-        src_node = ('host', src.mac)
-        dst_node = ('host', dst.mac)
-
-        graph = defaultdict(list)
-
-        def add_edge(a, b):
-            graph[a].append(b)
-            graph[b].append(a)
-
-        add_edge(('host', src.mac), ('switch', src.port.dpid))
-        add_edge(('host', dst.mac), ('switch', dst.port.dpid))
-
-        for s, neighbors in self.adjacency.items():
-            for t in neighbors:
-                add_edge(('switch', s), ('switch', t))
-
-        queue = deque([(src_node, [src_node])])
-        visited = {src_node}
-
-        while queue:
-            node, path = queue.popleft()
-            if node == dst_node:
-                labels = []
-                for n in path:
-                    if n[0] == 'host':
-                        labels.append(name_map[mac_to_host[n[1]].mac])
-                    else:
-                        labels.append('s%d' % n[1])
-                return labels, len(path) - 1
-
-            for neighbor in graph[node]:
-                if neighbor not in visited:
-                    visited.add(neighbor)
-                    queue.append((neighbor, path + [neighbor]))
-
-        return [], -1
+        _, prev = self._shortest_distances_and_prev(src.port.dpid)
+        switch_path = self._switch_path_from_prev(
+            src.port.dpid, dst.port.dpid, prev,
+        )
+        if not switch_path:
+            return [], -1
+        labels = [name_map.get(src.mac, src.mac)]
+        labels.extend('s%d' % dpid for dpid in switch_path)
+        labels.append(name_map.get(dst.mac, dst.mac))
+        return labels, len(labels) - 1
 
     def _print_all_paths(self, hosts):
         if len(hosts) < 2:
@@ -176,6 +291,7 @@ class ControllerApp(app_manager.OSKenApp):
 
         name_map = self._build_host_name_map(hosts)
         mac_to_host = {h.mac: h for h in hosts}
+        self.logger.info('Host pair paths (routing=%s):', self._routing_algo)
 
         for src in hosts:
             for dst in hosts:
@@ -196,25 +312,11 @@ class ControllerApp(app_manager.OSKenApp):
     def _compute_switch_path(self, src_dpid, dst_dpid):
         if src_dpid == dst_dpid:
             return ['s%d' % src_dpid], 0
-
-        graph = defaultdict(list)
-        for s, neighbors in self.adjacency.items():
-            for t in neighbors:
-                graph[s].append(t)
-
-        queue = deque([(src_dpid, [src_dpid])])
-        visited = {src_dpid}
-
-        while queue:
-            node, path = queue.popleft()
-            if node == dst_dpid:
-                return ['s%d' % n for n in path], len(path) - 1
-            for neighbor in graph[node]:
-                if neighbor not in visited:
-                    visited.add(neighbor)
-                    queue.append((neighbor, path + [neighbor]))
-
-        return [], -1
+        _, prev = self._shortest_distances_and_prev(src_dpid)
+        switch_path = self._switch_path_from_prev(src_dpid, dst_dpid, prev)
+        if not switch_path:
+            return [], -1
+        return ['s%d' % n for n in switch_path], len(switch_path) - 1
 
     def _print_topology_nx(self, hosts):
         graph = nx.Graph()
@@ -248,7 +350,10 @@ class ControllerApp(app_manager.OSKenApp):
         if len(switches) < 2:
             return
 
-        self.logger.info('Shortest paths between switches:')
+        self.logger.info(
+            'Shortest paths between switches (routing=%s):',
+            self._routing_algo,
+        )
         for src in switches:
             for dst in switches:
                 if src == dst:
